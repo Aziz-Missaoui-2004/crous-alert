@@ -1,9 +1,9 @@
-import { createClient } from "@supabase/supabase-js";
-import * as cheerio from "cheerio";
+
+import { createClient } from "npm:@supabase/supabase-js@2";
+import * as cheerio from "npm:cheerio@1.0.0";
 import { sendGmail } from "./email.ts";
 
 const CROUS_BASE = "https://trouverunlogement.lescrous.fr";
-const TOOL_ID = 47;
 const USER_AGENT = "CrousAlert-Edge/1.0";
 const ROOM_RE = /\b(chambre|room)\b/i;
 const STUDIO_RE = /\b(studio|t1(?:\s+bis)?)\b/i;
@@ -19,8 +19,12 @@ function normalize(value: string): string {
   return value.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").trim().toLocaleLowerCase("fr-FR");
 }
 
+function normalizeCity(value: string): string {
+  return normalize(value).replace(/[\s\p{Pd}]+/gu, " ").trim();
+}
+
 function matches(watch: Watch, listing: Listing): boolean {
-  if (normalize(watch.city) !== normalize(listing.city)) return false;
+  if (normalizeCity(watch.city) !== normalizeCity(listing.city)) return false;
   if (watch.postal_code && watch.postal_code !== listing.postal_code) return false;
   if (normalize(watch.housing_type) !== normalize(listing.housing_type)) return false;
   if (listing.price_min_cents === null && listing.price_max_cents === null) return watch.min_price_cents === null && watch.max_price_cents === null;
@@ -32,20 +36,35 @@ function matches(watch: Watch, listing: Listing): boolean {
 }
 
 async function getBounds(watch: Watch): Promise<string> {
-  const query = [watch.city, watch.postal_code].filter(Boolean).join(" ");
-  const response = await fetch(`https://api-adresse.data.gouv.fr/search/?q=${encodeURIComponent(query)}&limit=1`);
+  const params = new URLSearchParams({ q: watch.city, limit: "1", type: "municipality" });
+  if (watch.postal_code) params.set("postcode", watch.postal_code);
+  const response = await fetch(`https://api-adresse.data.gouv.fr/search/?${params}`);
   if (!response.ok) throw new Error(`Géocodage indisponible (${response.status}).`);
   const data = await response.json() as { features?: Array<{ geometry?: { coordinates?: [number, number] } }> };
   const coordinates = data.features?.[0]?.geometry?.coordinates;
-  if (!coordinates) throw new Error(`Zone introuvable pour ${query}.`);
+  if (!coordinates) throw new Error(`Zone introuvable pour ${[watch.city, watch.postal_code].filter(Boolean).join(" ")}.`);
   const [lon, lat] = coordinates;
   const radius = watch.postal_code ? 0.035 : 0.09;
   return `${lon - radius}_${lat + radius}_${lon + radius}_${lat - radius}`;
 }
 
-async function searchCards(watch: Watch): Promise<Array<{ id: string; residence: string; address: string }>> {
+async function getCurrentToolId(): Promise<number> {
+  const response = await fetch(`${CROUS_BASE}/api/global/context`, { headers: { "User-Agent": USER_AGENT } });
+  if (!response.ok) throw new Error(`Campagne CROUS indisponible (${response.status}).`);
+  const context = await response.json() as {
+    tools?: { currentSchoolYear?: { id?: number; isEnabled?: boolean; isLocked?: boolean } };
+  };
+  const campaign = context?.tools?.currentSchoolYear;
+  const id = campaign?.id;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || campaign?.isEnabled !== true || campaign.isLocked === true) {
+    throw new Error("Aucune campagne CROUS active pour l'année universitaire en cours.");
+  }
+  return id;
+}
+
+async function searchCards(watch: Watch, toolId: number): Promise<Array<{ id: string; residence: string; address: string }>> {
   const bounds = await getBounds(watch);
-  let nextUrl: string | null = `${CROUS_BASE}/tools/${TOOL_ID}/search`;
+  let nextUrl: string | null = `${CROUS_BASE}/tools/${toolId}/search`;
   let params: URLSearchParams | undefined = new URLSearchParams({ bounds, locationName: watch.city });
   const cards: Array<{ id: string; residence: string; address: string }> = [];
   const seen = new Set<string>();
@@ -70,8 +89,8 @@ async function searchCards(watch: Watch): Promise<Array<{ id: string; residence:
   return cards;
 }
 
-async function normalizeListing(card: { id: string; residence: string; address: string }, watch: Watch): Promise<Listing | null> {
-  const response = await fetch(`${CROUS_BASE}/api/fr/tools/${TOOL_ID}/accommodations/${card.id}`, { headers: { "User-Agent": USER_AGENT } });
+async function normalizeListing(card: { id: string; residence: string; address: string }, watch: Watch, toolId: number): Promise<Listing | null> {
+  const response = await fetch(`${CROUS_BASE}/api/fr/tools/${toolId}/accommodations/${card.id}`, { headers: { "User-Agent": USER_AGENT } });
   if (!response.ok) throw new Error(`Fiche CROUS indisponible pour ${card.id} (${response.status}).`);
   const detail = await response.json() as Record<string, unknown>;
   if (detail.available === false) return null;
@@ -85,14 +104,14 @@ async function normalizeListing(card: { id: string; residence: string; address: 
   const maximum = rent.max === undefined || rent.max === null ? minimum : Number(rent.max);
   const addressMatch = card.address.trim().match(POSTAL_RE);
   const area = detail.area && typeof detail.area === "object" ? detail.area as Record<string, unknown> : {};
-  return { source_key: String(detail.id ?? card.id), city: addressMatch?.[2]?.trim() ?? watch.city, postal_code: addressMatch?.[1] ?? null, housing_type: housingType, price_min_cents: Number.isFinite(minimum) ? minimum : null, price_max_cents: Number.isFinite(maximum) ? maximum : null, residence: card.residence || "Logement CROUS", address: card.address, url: `${CROUS_BASE}/tools/${TOOL_ID}/accommodations/${card.id}`, surface_m2: typeof area.min === "number" ? area.min : null, raw_data: { id: detail.id ?? card.id, label, area, occupationModes: detail.occupationModes ?? [] } };
+  return { source_key: String(detail.id ?? card.id), city: addressMatch?.[2]?.trim() ?? watch.city, postal_code: addressMatch?.[1] ?? null, housing_type: housingType, price_min_cents: Number.isFinite(minimum) ? minimum : null, price_max_cents: Number.isFinite(maximum) ? maximum : null, residence: card.residence || "Logement CROUS", address: card.address, url: `${CROUS_BASE}/tools/${toolId}/accommodations/${card.id}`, surface_m2: typeof area.min === "number" ? area.min : null, raw_data: { id: detail.id ?? card.id, label, area, occupationModes: detail.occupationModes ?? [] } };
 }
 
-async function fetchListings(watch: Watch): Promise<Listing[]> {
-  const cards = await searchCards(watch);
+async function fetchListings(watch: Watch, toolId: number): Promise<Listing[]> {
+  const cards = await searchCards(watch, toolId);
   const listings: Listing[] = [];
   for (const card of cards) {
-    const listing = await normalizeListing(card, watch);
+    const listing = await normalizeListing(card, watch, toolId);
     if (listing) listings.push(listing);
   }
   return listings;
@@ -107,9 +126,11 @@ async function run(mode: "shadow" | "active"): Promise<Result> {
   const { data: watches, error: watchesError } = await db.from("surveillances").select("id,city,postal_code,housing_type,min_price_cents,max_price_cents").eq("status", "active");
   if (watchesError) throw new Error(`Impossible de lire les surveillances Supabase : ${watchesError.message}`);
   result.watches = watches?.length ?? 0;
+  if (!watches?.length) return result;
+  const toolId = await getCurrentToolId();
   for (const watch of (watches ?? []) as Watch[]) {
     try {
-      const listings = await fetchListings(watch);
+      const listings = await fetchListings(watch, toolId);
       result.listings_seen += listings.length;
       for (const listing of listings) {
         if (!matches(watch, listing)) continue;

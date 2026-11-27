@@ -8,7 +8,7 @@ import { FullScreenLoader } from "./full-screen-loader";
 const key = "crous-last-activity";
 const timeout = 900000;
 type Profile = { role: "admin" | "user"; status: string; first_name: string; last_name: string };
-const publicRoutes = ["/connexion", "/premiere-connexion", "/auth/confirm", "/auth/callback", "/confirmation-en-attente"];
+const publicRoutes = ["/connexion", "/premiere-connexion", "/auth/confirm", "/auth/callback", "/confirmation-en-attente", "/confidentialite"];
 export function AccountShell({ children }: { children: React.ReactNode }) {
   const path = usePathname(), router = useRouter();
   const supabase = useMemo(() => createClient(), []);

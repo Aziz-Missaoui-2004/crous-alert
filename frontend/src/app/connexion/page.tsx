@@ -44,7 +44,7 @@ export default async function LoginPage({ searchParams }: PageProps<"/connexion"
           <Link href="/premiere-connexion">Première connexion</Link>
         </div>
       </section>
-        <footer className={styles.adminFooter} aria-label="Contact de l’administrateur">
+        <footer className={styles.adminFooter} aria-label="Contact et confidentialité">
           <div className={styles.adminFooterIdentity}>
             <span className={styles.adminFooterLabel}>
                Administrateur :
@@ -62,6 +62,8 @@ export default async function LoginPage({ searchParams }: PageProps<"/connexion"
               <Phone size={15} aria-hidden="true" />
               <span>+33 6 03 53 81 42</span>
             </a>
+
+            <Link href="/confidentialite">Politique de confidentialité</Link>
           </div>
         </footer>
 
