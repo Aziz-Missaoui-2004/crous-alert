@@ -1,7 +1,7 @@
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 import * as cheerio from "npm:cheerio@1.0.0";
-import { sendGmail } from "./email.ts";
+import { sendAccessRequestEmail, sendGmail } from "./email.ts";
 
 const CROUS_BASE = "https://trouverunlogement.lescrous.fr";
 const USER_AGENT = "CrousAlert-Edge/1.0";
@@ -167,7 +167,17 @@ async function runTracked(mode: "shadow" | "active"): Promise<Result> {
     const { data: runRow, error: startError } = await db.from("worker_runs").insert({ owner, status: "running" }).select("id").single();
     if (startError) throw new Error(`Impossible d'enregistrer le début du cycle : ${startError.message}`);
     runId = String(runRow.id);
+    const emailEnabled = Deno.env.get("EDGE_EMAIL_ENABLED") === "true";
+    const accessErrors = emailEnabled ? await processAccessRequestNotifications(db, owner) : [];
     const result = await run(mode);
+    if (emailEnabled && result.errors.length === 0) {
+      try {
+        result.errors.push(...await sendPendingNotifications(db));
+      } catch (error) {
+        result.errors.push(`Notifications : ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    result.errors.push(...accessErrors);
     result.run_id = runId;
     await db.from("worker_runs").update({ status: result.errors.length ? "failed" : "completed", finished_at: new Date().toISOString(), watches: result.watches, listings_seen: result.listings_seen, listings_matched: result.listings_matched, alerts_created: result.alerts_created, error: result.errors.join("\n") || null }).eq("id", runId);
     return result;
@@ -177,6 +187,50 @@ async function runTracked(mode: "shadow" | "active"): Promise<Result> {
   } finally {
     await db.rpc("release_worker_lock", { requested_lock_name: "crous-worker", requested_owner: owner });
   }
+}
+
+async function processAccessRequestNotifications(db: ReturnType<typeof createClient>, owner: string): Promise<string[]> {
+  const lock = { requested_lock_name: "crous-access-request-emails", requested_owner: owner };
+  const { data: acquired, error } = await db.rpc("acquire_worker_lock", { ...lock, ttl_seconds: 120 });
+  if (error) return [`Verrou des demandes d'accès : ${error.message}`];
+  if (!acquired) return [];
+  try {
+    return await sendAccessRequestNotifications(db);
+  } finally {
+    await db.rpc("release_worker_lock", lock);
+  }
+}
+
+async function sendAccessRequestNotifications(db: ReturnType<typeof createClient>): Promise<string[]> {
+  const { data, error } = await db
+    .from("access_request_notifications")
+    .select("profile_id, attempts, profiles!inner(status, role)")
+    .is("sent_at", null)
+    .lt("attempts", 3)
+    .eq("profiles.status", "pending")
+    .eq("profiles.role", "user")
+    .order("created_at")
+    .limit(5);
+  if (error) return [`Demandes d'accès : ${error.message}`];
+
+  const errors: string[] = [];
+  for (const request of data ?? []) {
+    let sendError: string | null = null;
+    try {
+      await sendAccessRequestEmail();
+    } catch (error) {
+      sendError = error instanceof Error ? error.message : String(error);
+      errors.push(`E-mail de demande d'accès : ${sendError}`);
+    }
+    const { error: updateError } = await db.from("access_request_notifications").update({
+      attempts: request.attempts + 1,
+      last_error: sendError,
+      sent_at: sendError === null ? new Date().toISOString() : null,
+    }).eq("profile_id", request.profile_id);
+    if (updateError) errors.push(`État de l'e-mail de demande d'accès : ${updateError.message}`);
+    if (sendError || updateError) break;
+  }
+  return errors;
 }
 
 async function sendPendingNotifications(db: ReturnType<typeof createClient>): Promise<string[]> {
@@ -211,23 +265,19 @@ async function sendPendingNotifications(db: ReturnType<typeof createClient>): Pr
 Deno.serve(async (request) => {
   if (request.method !== "POST") return json({ error: "Méthode POST requise." }, 405);
   try {
-    const body = await request.json().catch(() => ({})) as { mode?: "shadow" | "active" };
-    const mode = body.mode === "active" && request.headers.get("x-worker-mode") === "active" ? "active" : "shadow";
-    const result = await runTracked(mode);
-    if (mode === "active" && result.errors.length === 0 && Deno.env.get("EDGE_EMAIL_ENABLED") === "true") {
+    const body = await request.json().catch(() => ({})) as { mode?: "shadow" | "active" | "access_requests" };
+    const requestedMode = request.headers.get("x-worker-mode");
+    if (body.mode === "access_requests" && requestedMode === "access_requests") {
+      if (Deno.env.get("EDGE_EMAIL_ENABLED") !== "true") return json({ ok: true, skipped: true });
       const url = Deno.env.get("SUPABASE_URL");
       const key = Deno.env.get("SUPABASE_SECRET_KEY") ?? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-      if (!url || !key) throw new Error("SUPABASE_URL et SUPABASE_SECRET_KEY sont requis pour les notifications.");
+      if (!url || !key) throw new Error("SUPABASE_URL et SUPABASE_SECRET_KEY sont requis.");
       const db = createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
-      try {
-        result.errors.push(...await sendPendingNotifications(db));
-      } catch (error) {
-        result.errors.push(`Notifications: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      if (result.errors.length && result.run_id) {
-        await db.from("worker_runs").update({ status: "failed", error: result.errors.join("\n") }).eq("id", result.run_id);
-      }
+      const errors = await processAccessRequestNotifications(db, `edge:${crypto.randomUUID()}`);
+      return json({ ok: errors.length === 0 }, errors.length ? 502 : 200);
     }
+    const mode = body.mode === "active" && requestedMode === "active" ? "active" : "shadow";
+    const result = await runTracked(mode);
     return json({ ok: result.errors.length === 0, ...result }, result.errors.length ? 502 : 200);
   } catch (error) {
     return json({ ok: false, error: error instanceof Error ? error.message : String(error) }, 500);
