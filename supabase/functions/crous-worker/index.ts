@@ -6,7 +6,7 @@ import { sendAccessRequestEmail, sendGmail } from "./email.ts";
 const CROUS_BASE = "https://trouverunlogement.lescrous.fr";
 const USER_AGENT = "CrousAlert-Edge/1.0";
 const ROOM_RE = /\b(chambre|room)\b/i;
-const STUDIO_RE = /\b(studio|t1(?:\s+bis)?)\b/i;
+const STUDIO_RE = /\b(studio|studette|t1(?:\s+bis)?)\b/i;
 const POSTAL_RE = /\b(\d{5})\s+([^,]+)$/;
 
 type Watch = { id: string; city: string; postal_code: string | null; housing_type: string; min_price_cents: number | null; max_price_cents: number | null };
@@ -95,7 +95,14 @@ async function normalizeListing(card: { id: string; residence: string; address: 
   const detail = await response.json() as Record<string, unknown>;
   if (detail.available === false) return null;
   const label = String(detail.label ?? "");
-  const housingType = ROOM_RE.test(label) ? "chambre" : STUDIO_RE.test(label) ? "studio" : null;
+  const description = typeof detail.description === "string" ? cheerio.load(detail.description).text().trim() : "";
+  // The description is for this unit. The residence description may mention other unit types.
+  const describedAsStudio = /^(?:studio|studette)\b/i.test(description);
+  const describedAsRoom = /^chambre\b/i.test(description);
+  const housingType = describedAsStudio ? "studio"
+    : describedAsRoom || ROOM_RE.test(label) ? "chambre"
+    : STUDIO_RE.test(label) ? "studio"
+    : null;
   if (!housingType) return null;
   const modes = Array.isArray(detail.occupationModes) ? detail.occupationModes as Array<Record<string, unknown>> : [];
   const preferred = modes.find((mode) => mode.type === "alone") ?? modes[0];
